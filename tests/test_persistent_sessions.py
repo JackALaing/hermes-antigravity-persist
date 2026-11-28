@@ -512,9 +512,37 @@ class PersistentSessionTests(unittest.TestCase):
 
     # -- custom agent (custom_agent.py) on the persistent home -------------
     def _agent_supported(self, supported=True):
+        """A verified agy version plus the explicit opt-in the custom agent needs."""
+        import contextlib
         import custom_agent
         version = custom_agent.MIN_AGY_VERSION if supported else None
-        return patch("custom_agent.agy_version", return_value=version)
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch.dict(os.environ, {"ANTIGRAVITY_ENABLE_CUSTOM_AGENT": "1"}))
+        stack.enter_context(patch("custom_agent.agy_version", return_value=version))
+        return stack
+
+    def test_persistent_spawns_run_agys_default_agent_without_the_opt_in(self):
+        import custom_agent
+        with patch("custom_agent.agy_version", return_value=custom_agent.MIN_AGY_VERSION):
+            self._two_turns(self._client())
+        self.assertNotIn("--agent", self.world.workers[0].cmd)
+        self.assertFalse(custom_agent.agent_path(self.store.home).exists())
+        self.assertEqual(self._record()["agent"], "")
+
+    def test_a_custom_agent_conversation_refreshes_once_the_opt_in_is_removed(self):
+        client = self._client()
+        m1 = [{"role": "system", "content": "sys"}, {"role": "user", "content": "first question"}]
+        with self._agent_supported():
+            c1 = self._create(client, m1)
+        self.assertNotEqual(self._record()["agent"], "")
+        with self.assertLogs(level="INFO") as logs:
+            self._create(client, m1 + [self._reply(c1), {"role": "user", "content": "second"}])
+        self.assertTrue([line for line in logs.output
+                         if line.endswith("Refreshing persistent agy conversation: agent changed")], logs.output)
+        self.assertIn("--agent", self.world.workers[0].cmd)
+        self.assertNotIn("--agent", self.world.workers[-1].cmd)
+        self.assertNotIn("--conversation", self.world.workers[-1].cmd)
+        self.assertEqual(self._record()["agent"], "")
 
     def test_persistent_spawns_run_as_the_custom_agent_and_resume_with_it(self):
         import custom_agent
