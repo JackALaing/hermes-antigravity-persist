@@ -118,6 +118,13 @@ class FakeAgy:
             self._emit({"event": "init", "conversation_id": self.conversation,
                         "init": {"model": "m"}})
         seed = content.startswith(("[CONTEXT ONLY", "[ACTIVE TOOL LOOP"))
+        if not seed and self.world.native_tools:
+            # The model calls one of agy's own tools on a real turn; the
+            # stream neutralizes it and kills this process mid-turn.
+            self._emit({"event": "step_update", "step_update": {
+                "conversation_id": self.conversation, "step_type": "tool",
+                "tool_name": self.world.native_tools.pop(0)}})
+            return
         if seed:
             reply = self.world.seed_reply
             if self.world.seed_tool:
@@ -156,6 +163,8 @@ class World:
         self.seed_reply = "ACK"
         self.seed_status = "SUCCESS"
         self.seed_tool = False
+        # Native tool names the next real turns call, one per turn.
+        self.native_tools = []
         self.lose_conversations = False
         self.refuse_agent = False
         self.no_step_usage = False
@@ -810,6 +819,35 @@ class PersistentSessionTests(unittest.TestCase):
             self.assertLess(persist.utf8_len(payload), persist.MAX_STDIN_BYTES)
         self.assertIn("THE QUESTION", received[-1])
         self.assertLess(persist.utf8_len(received[-1]), persist.MAX_STDIN_BYTES)
+
+    # -- neutralized native tool steps (issue #61 on the persistent path) ----
+    def test_a_blocked_native_step_ends_empty_and_the_retry_carries_the_note(self):
+        from client import _NATIVE_BLOCK_NOTE
+
+        client = self._client()
+        messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "write the briefing"}]
+        self.world.native_tools = ["execute_code"]
+        blocked = self._create(client, messages)
+        # Empty, so Hermes retries the turn instead of taking the notice as the answer.
+        self.assertIsNone(blocked.choices[0].message.content)
+        self.assertEqual(client._native_block_streak, 1)
+
+        self.world.replies = ["the briefing"]
+        answered = self._create(client, messages)
+        self.assertEqual(answered.choices[0].message.content, "the briefing")
+        self.assertTrue(self.world.workers[-1].received[-1].endswith(
+            _NATIVE_BLOCK_NOTE.format(tool="execute_code")))
+        self.assertEqual(client._native_block_streak, 0)
+        self.assertIsNone(client._native_block_note)
+
+    def test_a_repeated_blocked_native_step_shows_the_notice(self):
+        client = self._client()
+        messages = [{"role": "user", "content": "write the briefing"}]
+        self.world.native_tools = ["execute_code", "execute_code"]
+        self.assertIsNone(self._create(client, messages).choices[0].message.content)
+        # A second empty in a row would make Hermes fail over to another provider.
+        notice = self._create(client, messages).choices[0].message.content
+        self.assertIn("blocked by host security policy", notice)
 
     # -- failure, cancel, locking ------------------------------------------
     def test_failed_turn_marks_needs_refresh_and_releases_lock(self):

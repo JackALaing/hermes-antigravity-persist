@@ -835,16 +835,22 @@ class AntigravityClient:
         the same history up to its tail, which Hermes may decorate with its
         own retry hint. Any other request drops it and ends the streak.
         """
+        note = self._take_native_block_note(messages)
+        if note is not None:
+            segments[-1] = f"{segments[-1].rstrip()}\n\n{note}"
+
+    def _take_native_block_note(self, messages: list[dict[str, Any]]) -> str | None:
+        """Spend the pending native-block note; None unless ``messages`` retries the blocked turn."""
         with self._lock:
             pending = getattr(self, "_native_block_note", None)
             self._native_block_note = None
         if pending is None:
-            return
+            return None
         note, earlier = pending
         if len(messages) < len(earlier) or earlier[:-1] != messages[: len(earlier) - 1]:
             self._clear_native_block_streak()
-            return
-        segments[-1] = f"{segments[-1].rstrip()}\n\n{note}"
+            return None
+        return note
 
     def _purge_isolated_conversations(self) -> None:
         """Purge isolated conversation database files on session reset or new conversation."""
