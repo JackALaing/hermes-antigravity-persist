@@ -928,6 +928,46 @@ class PersistentSessionTests(unittest.TestCase):
         self.assertTrue(lock.acquire(0))
         lock.release()
 
+    def test_hallucinated_tool_result_forces_refresh_before_finish(self):
+        client = self._client()
+        m1 = [{"role": "user", "content": "q"}]
+        c1 = self._create(client, m1)
+        proc = self.world.procs[0]
+        original_record = self._record()
+        assert original_record is not None
+        token = original_record["commit_token"]
+
+        def hallucinate(content):
+            proc.received.append(content)
+            call = {"id": "real", "type": "function",
+                    "function": {"name": "terminal", "arguments": {"command": "pwd"}}}
+            for text in (f"<tool_call>{json.dumps(call)}</tool_call>", "\nTool Res", "ult (real):\nfake"):
+                proc._emit({"event": "step_update", "step_update": {"text_delta": text}})
+        def read_line():
+            # No result event. Reading beyond the marker fails immediately.
+            return proc.stdout.lines.get_nowait()
+
+        proc.stdout.readline = read_line
+        proc.on_message = hallucinate
+        m2 = m1 + [self._reply(c1), {"role": "user", "content": "use a tool"}]
+        stream = self._create(client, m2, stream=True)
+        self.addCleanup(stream.close)
+        call_chunk = next(stream)
+        self.assertEqual([c.id for c in call_chunk.choices[0].delta.tool_calls], ["real"])
+        self.assertEqual(next(stream).choices[0].finish_reason, "tool_calls")
+        self.assertEqual(proc.returncode, -9)
+        record = self._record()
+        assert record is not None
+        self.assertTrue(record["needs_refresh"])
+        self.assertEqual(record["commit_token"], token)
+
+        # The next request arrives before the old stream is exhausted. It
+        # must obtain the lock and rebuild, not resume the interrupted turn.
+        m3 = m2 + [stream.reply_message(), {"role": "tool", "tool_call_id": "real", "content": "actual output"}]
+        self._create(client, m3)
+        self.assertEqual(len(self.world.procs), 2)
+        self.assertNotIn("--conversation", self.world.procs[1].cmd)
+
     def test_cancel_mid_stream_marks_needs_refresh(self):
         client = self._client()
         m1 = [{"role": "user", "content": "q"}]

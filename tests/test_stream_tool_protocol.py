@@ -89,6 +89,69 @@ def _consumed(chunks):
     return calls, contents, finishes
 
 
+@pytest.mark.parametrize("source", ["same_delta", "split_delta", "result_only"])
+@pytest.mark.parametrize("is_worker", [False, True])
+def test_hallucinated_result_keeps_only_calls_before_header(source, is_worker):
+    first = _block("first", "first")
+    second = _block("second", "second")
+    fake = _block("not a real call", "fake")
+    if source == "result_only":
+        events = _events(final=first + second + "\nTool Result (second):\n" + fake)
+    elif source == "same_delta":
+        events = _events(first + second + "\nTool Result (second):\n" + fake)[:-1]
+    else:
+        events = _events(first, second, "Tool Res", "ult (second):\n")[:-1]
+    stream, proc, client = _stream(events, is_worker=is_worker)
+    if is_worker:
+        client._worker_proc = proc
+    if source != "result_only":
+        # Fail immediately if the stream tries to read past the marker. In
+        # production agy may stay alive without ever giving us a result.
+        lines = proc.stdout.readlines()
+        proc.stdout = MagicMock()
+        proc.stdout.readline.side_effect = lines
+
+    calls, contents, finishes = _consumed(list(stream))
+    assert [call.id for call in calls] == ["first", "second"]
+    assert contents == []
+    assert finishes == ["tool_calls"]
+    if is_worker:
+        client._terminate_worker.assert_called_once_with()
+        client._update_worker_history.assert_not_called()
+        client._on_worker_turn_success.assert_not_called()
+    else:
+        client._terminate_process.assert_called_with(proc)
+
+
+def test_tool_result_header_without_accepted_call_is_plain_text():
+    text = "<tool_call>bad markup</tool_call>\nTool Result (example):\nexample output"
+    stream, _, _ = _stream(_events(text))
+    calls, contents, finishes = _consumed(list(stream))
+    assert not calls
+    assert "".join(contents) == text
+    assert finishes == ["stop"]
+
+
+def test_tool_result_mention_in_argument_or_midline_keeps_following_call():
+    first = _block("\nTool Result (example): should be preserved", "first")
+    second = _block("next", "second")
+    # More than a detector's bounded tail, with no intervening newline.
+    stream, _, _ = _stream(_events(first, "prose " + "x" * 300, "Tool Res", "ult (example):", second))
+    calls, _, finishes = _consumed(list(stream))
+    assert [call.id for call in calls] == ["first", "second"]
+    assert finishes == ["tool_calls"]
+
+
+def test_rejected_call_before_hallucinated_result_still_fails():
+    bad = "<tool_call>" + json.dumps({
+        "id": "bad", "type": "function",
+        "function": {"name": "write_file", "arguments": '{"path": "fixture.txt'},
+    }) + "</tool_call>"
+    stream, _, _ = _stream(_events(_block("ok") + bad + "\nTool Result (same):\nfake"))
+    with pytest.raises(RuntimeError, match="not valid JSON"):
+        list(stream)
+
+
 def test_closing_tag_inside_json_string_does_not_split_the_call():
     block = _block("text </tool_call> text")
     # Split inside the literal sequence so the streaming loop must carry the
