@@ -1092,6 +1092,30 @@ class ByteGuardTests(unittest.TestCase):
         tail = out[-1][out[-1].index("USER REQUEST THIS TOOL LOOP IS SERVING"):]
         self.assertTrue(request in tail, "the rebuild's closing keeps the whole request")
 
+    def test_compaction_summary_request_restates_only_its_live_ask(self):
+        # Hermes folds the live request into its compaction message; updates
+        # and rebuild closings restate the ask, and the rebuild still carries
+        # the whole summary once as an entry of the active tool loop.
+        padding = "SUMMARY-BODY " * 3_000
+        summary = (
+            "[CONTEXT COMPACTION — REFERENCE ONLY] " + padding
+            + "\n--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---\n\n"
+            + "Fix the plugin"
+        )
+        history = [{"role": "user", "content": summary},
+                   {"role": "assistant", "content": "", "tool_calls": [_call("c1", "terminal", "{}")]},
+                   {"role": "tool", "tool_call_id": "c1", "content": "OUT-1 patched"}]
+        update = split_delta(history[1:], pending_user_text=persist._latest_user_text(history))
+        self.assertEqual(len(update), 1)
+        self.assertNotIn("SUMMARY-BODY", update[0])
+        self.assertIn("Fix the plugin", update[0][update[0].index("USER REQUEST THIS TOOL LOOP IS SERVING"):])
+        out = pack_refresh([{"role": "system", "content": "SYS"}, *history], model="m", tools=TOOLS, tool_choice=None)
+        joined = "\n".join(out)
+        self.assertEqual(joined.count(padding), 1, "the summary body is kept once")
+        tail = out[-1][out[-1].index("USER REQUEST THIS TOOL LOOP IS SERVING"):]
+        self.assertNotIn("SUMMARY-BODY", tail)
+        self.assertIn("Fix the plugin", tail)
+
     def test_single_huge_message_is_split_across_seeds(self):
         delta = [{"role": "user", "content": "PASTE " + "q" * 400_000},
                  {"role": "assistant", "content": "ok"}, {"role": "user", "content": "now answer"}]
