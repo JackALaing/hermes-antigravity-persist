@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -70,7 +71,8 @@ class NativeBlockRetryTests(unittest.TestCase):
             ]
         return procs, results
 
-    def test_live_prose_then_native_block_signals_retry_without_releasing_calls(self) -> None:
+    @patch.dict(os.environ, {"ANTIGRAVITY_BUFFER_TOOL_TURNS": "0"})
+    def test_live_prose_opt_out_still_withholds_calls_on_native_block(self) -> None:
         client = AntigravityClient()
         self.addCleanup(client.close)
 
@@ -118,7 +120,6 @@ class NativeBlockRetryTests(unittest.TestCase):
         bad = _proc(_blocked("conv-b", "terminal", prefix="I will try again."))
         with patch("subprocess.Popen", return_value=bad), patch.object(client, "_terminate_process") as terminate:
             stream = client.chat.completions.create(model=MODEL, messages=retry, tools=TOOLS, stream=True)
-            self.assertEqual(next(stream).choices[0].delta.content, "I will try again.")
             with self.assertRaisesRegex(NativeToolProtocolError, "native tool protocol.*terminal") as caught:
                 next(stream)
             terminate.assert_called_once_with(bad)

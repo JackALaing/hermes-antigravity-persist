@@ -412,6 +412,7 @@ _HALLUCINATION_TAIL_LIMIT = 256
 # 115 s of silence before its first line, so the 120 s the issue proposes
 # would kill live turns.
 _DEFAULT_STREAM_STALL_SECONDS = 300.0
+_BUFFER_PROGRESS_INTERVAL_SECONDS = 30.0
 _STREAM_STALL_ENV = "ANTIGRAVITY_STREAM_STALL_SECONDS"
 
 
@@ -1294,19 +1295,29 @@ class AntigravityStream(Iterator[Any]):
             ) from exc
 
     def _stream_generator(self) -> Iterator[Any]:
-        # Text remains live; executable calls are provisional until the
-        # entire turn has passed its protocol, status and usage checks.
-        pending_calls: list[Any] = []
+        # Hermes treats a stream error after visible prose as truncation, not
+        # a provider error. Hold tool-turn prose so a native block can still
+        # reach Hermes for retry or fallback. Calls always stay provisional.
+        buffer_tool_turn = self.has_tools and os.environ.get("ANTIGRAVITY_BUFFER_TOOL_TURNS") != "0"
+        pending: list[Any] = []
+        last_progress = time.monotonic() if buffer_tool_turn else 0.0
         with contextlib.closing(self._read_turn()) as turn:
             for chunk in turn:
                 if chunk.choices:
                     choice = chunk.choices[0]
-                    if choice.delta.tool_calls:
-                        pending_calls.append(chunk)
-                        continue
                     if choice.finish_reason:
-                        yield from pending_calls
-                        pending_calls.clear()
+                        yield from pending
+                        pending.clear()
+                    elif buffer_tool_turn or choice.delta.tool_calls:
+                        pending.append(chunk)
+                        if buffer_tool_turn and (
+                            (now := time.monotonic()) - last_progress >= _BUFFER_PROGRESS_INTERVAL_SECONDS
+                        ):
+                            # A choice-less chunk refreshes Hermes' stale-stream
+                            # timer without exposing any part of the response.
+                            last_progress = now
+                            yield SimpleNamespace(id=chunk.id, model=chunk.model, choices=[], usage=None)
+                        continue
                 yield chunk
 
     def _read_turn(self) -> Generator[Any, None, None]:

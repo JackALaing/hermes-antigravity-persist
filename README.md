@@ -107,6 +107,8 @@ Reasoning text in `stream-json` remains blocked upstream: `agy` exposes no flag 
 | `claude-sonnet-4-6` | Partial | Works with moderate toolsets (tested up to 10 tools); refuses or flips to native with large toolsets (~40 tools) |
 | `gpt-oss-120b` | Follows | Tested with full toolset |
 
+Tool-enabled turns buffer prose and tool calls until the response passes validation. This lets Hermes retry a blocked native tool turn or fall back after a second block without treating already displayed prose as a truncated answer. Tool-free turns still stream live. Set `ANTIGRAVITY_BUFFER_TOOL_TURNS=0` to stream prose live on tool-enabled turns as well; tool calls still wait for validation, but a block after visible prose can be treated as truncation.
+
 Models that ignore the protocol attempt `agy`'s native `RunCommand`/`WriteToFile` steps. The plugin neutralizes these (stream watcher kills the process), but every tool-using turn fails. The table describes `agy`'s default agent, which is what runs on `agy` older than 1.5.16.
 
 On `agy` 1.5.16 or newer the plugin runs its own agent instead (see **Own agent instead of agy's** above), so the persona prompt and the `run_command`/`write_file` tools are not there to obey. Measured on `claude-sonnet-4-6` with Hermes' 37-tool schema and a prompt that needs the `terminal` tool, 8 runs each: the default agent emitted `<tool_call>` 6 times and went native (`run_command`, neutralized, turn lost) twice; the plugin's agent emitted `<tool_call>` 8 times. `read_file` stays available for media, so a model can still attempt a native read of a non-media path; that step is neutralized as before. `gemini-3.6-flash` was not on the account used for the measurement, so its row is unverified under the plugin's agent.
