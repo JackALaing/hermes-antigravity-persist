@@ -45,6 +45,7 @@ def worker(tmp_path, monkeypatch):
     cl._worker_effort = None
     cl._worker_history = [{"role": "user", "content": "previous turn"}]
     cl._conversation_history = list(cl._worker_history)
+    cl._conversation_last_assistant = None
     cl._worker_conversation_id = "synthetic-conversation"
     cl._worker_media_rules = frozenset()
     cl._worker_usage_baseline = {"input_tokens": 123}

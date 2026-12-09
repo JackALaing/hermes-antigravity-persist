@@ -2023,14 +2023,18 @@ def _tool_call_from_object(
     fn_name = fn.get("name")
     if not isinstance(fn_name, str) or not fn_name.strip():
         return None
+    protocol_mutated = frame_repaired or fn_name != fn_name.strip()
     fn_name = fn_name.strip()
     call_id = obj.get("id")
     if not isinstance(call_id, str) or not call_id.strip():
         call_id = f"call_{ordinal}"
+        protocol_mutated = True
     fn_args = fn.get("arguments", "{}")
     arguments_error = None
     if isinstance(fn_args, str):
-        fn_args, arguments_error = _normalize_tool_arguments(fn_name, fn_args, tool_schemas)
+        raw_args = fn_args
+        fn_args, arguments_error = _normalize_tool_arguments(fn_name, raw_args, tool_schemas)
+        protocol_mutated |= fn_args != raw_args
     else:
         if frame_repaired and isinstance(fn_args, dict):
             misfit = _arguments_fit_schema(fn_args, (tool_schemas or {}).get(fn_name))
@@ -2044,6 +2048,7 @@ def _tool_call_from_object(
         type="function",
         function=SimpleNamespace(name=fn_name, arguments=fn_args),
         arguments_error=arguments_error,
+        protocol_mutated=protocol_mutated,
     )
 
 
@@ -2286,6 +2291,7 @@ def _parse_tool_block(
                 type="function",
                 function=SimpleNamespace(name=name, arguments=args),
                 arguments_error=getattr(call, "arguments_error", None),
+                protocol_mutated=call.protocol_mutated,
             )
         )
     return deltas, cleaned_text.strip()

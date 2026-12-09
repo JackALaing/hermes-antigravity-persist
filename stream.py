@@ -1240,6 +1240,8 @@ class AntigravityStream(Iterator[Any]):
         text_buffer = ""
         usage_data: dict[str, Any] = {}
         has_tool_calls = False
+        reply_mutated = False
+        reply_complete = False
         used_tool_call_ids: set[str] = set()
         next_tool_call_index = 0
 
@@ -1252,12 +1254,14 @@ class AntigravityStream(Iterator[Any]):
             host keys deltas by (index, id), so both must be unique for the
             whole turn.
             """
-            nonlocal next_tool_call_index
+            nonlocal next_tool_call_index, reply_mutated
             for call in calls:
                 call.index = next_tool_call_index
                 next_tool_call_index += 1
                 call_id = getattr(call, "id", "")
+                reply_mutated |= bool(getattr(call, "protocol_mutated", False))
                 if not call_id or call_id in used_tool_call_ids:
+                    reply_mutated = True
                     suffix = next_tool_call_index
                     call_id = f"call_{suffix}"
                     while call_id in used_tool_call_ids:
@@ -1984,6 +1988,7 @@ class AntigravityStream(Iterator[Any]):
             else:
                 if self.client is not None and hasattr(self.client, "_clear_native_block_streak"):
                     self.client._clear_native_block_streak()
+                reply_complete = True
                 yield self._make_chunk(finish_reason=finish_reason)
 
             usage = SimpleNamespace(
@@ -2029,6 +2034,13 @@ class AntigravityStream(Iterator[Any]):
             if self.is_worker:
                 if (success and not self._interrupted
                         and getattr(self.client, "_cancelled", False) is not True):
+                    # Persistent turns have their own durable fingerprint and
+                    # delta rules; only the per-client worker records this reply.
+                    remember_reply = getattr(self.client, "_remember_worker_reply", None)
+                    if callable(remember_reply):
+                        clean = (reply_complete and not reply_mutated and not self._corrections_sent
+                                 and not self._rejected_calls)
+                        remember_reply(self.proc, self.reply_message() if clean else None)
                     self.client._update_worker_history(self.messages)
                     self._release_worker_lock_once()
                 else:

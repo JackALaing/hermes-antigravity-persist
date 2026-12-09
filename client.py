@@ -155,6 +155,39 @@ _AUTH_CONTENTION_SIGNATURES = (
 )
 
 
+def _assistant_identity(message: Any) -> tuple | None:
+    """Comparable reply, allowing Hermes' wire-only JSON normalization."""
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+        return None
+    text = message.get("content")
+    if text is not None and not isinstance(text, str):
+        return None
+    calls = message.get("tool_calls", [])
+    if calls is None:
+        calls = []
+    if not isinstance(calls, list):
+        return None
+    identity = []
+    for call in calls:
+        if not isinstance(call, dict) or call.get("type", "function") != "function":
+            return None
+        fn = call.get("function")
+        if not isinstance(fn, dict) or not call.get("id") or not fn.get("name"):
+            return None
+        try:
+            args = fn["arguments"]
+            if isinstance(args, str):
+                args = json.loads(args)
+            if not isinstance(args, dict):
+                return None
+            canonical = json.dumps(args, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        except (KeyError, TypeError, ValueError, RecursionError):
+            return None
+        identity.append((call["id"], fn["name"], canonical))
+    text = (text or "").strip()
+    return (text, tuple(identity)) if text or identity else None
+
+
 def _empty_no_result(completion: Any) -> bool:
     """True when a completion carries neither content, tool calls, nor a
     finish reason — the shape ``collect_stream_completion`` returns when the
@@ -489,6 +522,7 @@ class AntigravityClient:
         self._worker_history: list[dict[str, Any]] = []
         self._worker_conversation_id: str | None = None
         self._conversation_history: list[dict[str, Any]] = []
+        self._conversation_last_assistant: tuple | None = None
         # Media rules the LIVE worker's settings.json contained at spawn:
         # agy reads permissions only at spawn, so a turn referencing new
         # media paths must respawn the worker (conversation preserved).
@@ -758,6 +792,7 @@ class AntigravityClient:
         if not keep_conversation:
             self._worker_conversation_id = None
             self._conversation_history = []
+            self._conversation_last_assistant = None
             self._resume_usage_baseline = None
 
     def _terminate_worker(self, keep_conversation: bool = False) -> None:
@@ -868,6 +903,12 @@ class AntigravityClient:
             self._worker_history = msg_list
             self._conversation_history = msg_list
             self._arm_idle_timer_locked()
+
+    def _remember_worker_reply(self, proc: subprocess.Popen, reply: dict[str, Any] | None) -> None:
+        identity = _assistant_identity(reply)
+        with self._lock:
+            if not self._cancelled and proc is self._worker_proc:
+                self._conversation_last_assistant = identity
 
     def _cancel_idle_timer_locked(self) -> None:
         timer = self._worker_idle_timer
@@ -1390,17 +1431,23 @@ class AntigravityClient:
                 raise
             try:
                 with self._lock:
-                    ref_history = (
-                        self._worker_history
-                        if (self._worker_proc is not None and self._worker_proc.poll() is None)
-                        else self._conversation_history
-                    )
+                    worker_alive = self._worker_proc is not None and self._worker_proc.poll() is None
+                    ref_history = self._worker_history if worker_alive else self._conversation_history
                     is_continuation = _messages_match_prefix(ref_history, messages_list)
                     conv_id_to_resume = self._worker_conversation_id if is_continuation else None
+                    same_live_worker = (worker_alive and self._worker_model == resolved_model
+                                        and self._worker_effort == effort)
+                    prior_reply = (
+                        self._conversation_last_assistant if same_live_worker or conv_id_to_resume else None
+                    )
 
                 if is_continuation:
+                    delta = messages_list[len(ref_history):]
+                    if (len(delta) >= 2 and prior_reply is not None
+                            and _assistant_identity(delta[0]) == prior_reply):
+                        delta = delta[1:]
                     prompt_payload = _format_delta_prompt(
-                        messages_list[len(ref_history):],
+                        delta,
                         pending_user_text=_latest_user_text(messages_list),
                         media_sink=self._materialized_media,
                     )
