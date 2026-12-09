@@ -1252,6 +1252,9 @@ class AntigravityStream(Iterator[Any]):
 
         has_content = False
         in_tool_call = False
+        # While inside a tool frame, where the next scan for its closing tag
+        # can start: text before it was already searched and only grows.
+        tool_close_scan_from = 0
         md_state = _MarkdownCodeState()
         error_msg = ""
         status = ""
@@ -1493,12 +1496,16 @@ class AntigravityStream(Iterator[Any]):
                             text_buffer += text_delta
                             while text_buffer:
                                 if in_tool_call:
+                                    if text_buffer.find(_TOOL_CALL_CLOSE, tool_close_scan_from) == -1:
+                                        tool_close_scan_from = max(0, len(text_buffer) - len(_TOOL_CALL_CLOSE) + 1)
+                                        break
                                     end_idx = _find_tool_call_close(text_buffer)
                                     if end_idx != -1:
                                         full_end = end_idx + len(_TOOL_CALL_CLOSE)
                                         block = text_buffer[:full_end]
                                         text_buffer = text_buffer[full_end:]
                                         in_tool_call = False
+                                        tool_close_scan_from = 0
                                         parsed_calls, extra_text = _parse_tool_block(
                                             block, tool_schemas=self._tool_schemas
                                         )
@@ -1525,6 +1532,7 @@ class AntigravityStream(Iterator[Any]):
                                                 has_content = True
                                                 yield self._make_chunk(content=extra_text)
                                     else:
+                                        tool_close_scan_from = max(0, len(text_buffer) - len(_TOOL_CALL_CLOSE) + 1)
                                         break
                                 else:
                                     idx = _find_unquoted_tool_call_open(text_buffer, md_state)
@@ -1537,6 +1545,7 @@ class AntigravityStream(Iterator[Any]):
                                                 yield self._make_chunk(content=safe_text)
                                         text_buffer = text_buffer[idx:]
                                         in_tool_call = True
+                                        tool_close_scan_from = 0
                                     else:
                                         k = _longest_tool_call_prefix_match(text_buffer)
                                         if k > 0:
@@ -1599,6 +1608,7 @@ class AntigravityStream(Iterator[Any]):
                         self._send_tool_call_correction(res)
                         text_buffer = ""
                         in_tool_call = False
+                        tool_close_scan_from = 0
                         md_state = _MarkdownCodeState()
                         deadline = time.monotonic() + self.timeout
                         continue
