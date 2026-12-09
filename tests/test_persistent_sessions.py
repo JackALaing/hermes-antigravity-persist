@@ -848,34 +848,63 @@ class PersistentSessionTests(unittest.TestCase):
         self.assertIn("THE QUESTION", received[-1])
         self.assertLess(persist.utf8_len(received[-1]), persist.MAX_STDIN_BYTES)
 
-    # -- neutralized native tool steps (issue #61 on the persistent path) ----
-    def test_a_blocked_native_step_ends_empty_and_the_retry_carries_the_note(self):
+    # -- corrective native-tool retries -----------------------------------
+    def test_native_block_on_resume_refreshes_in_a_fresh_conversation(self):
         from client import _NATIVE_BLOCK_NOTE
 
         client = self._client()
-        messages = [{"role": "system", "content": "sys"}, {"role": "user", "content": "write the briefing"}]
+        initial = [{"role": "user", "content": "first question"}]
+        first = self._create(client, initial)
+        prior = self._record()
+        original = self.world.workers[-1]
+        messages = [*initial, self._reply(first), {"role": "user", "content": "write the briefing"}]
         self.world.native_tools = ["execute_code"]
         blocked = self._create(client, messages)
-        # Empty, so Hermes retries the turn instead of taking the notice as the answer.
         self.assertIsNone(blocked.choices[0].message.content)
-        self.assertEqual(client._native_block_streak, 1)
+        self.assertEqual(blocked.choices[0].finish_reason, "stop")
+        self.assertEqual(len(self.world.workers), 1)
+        self.assertEqual(len(original.received), 2)
+        self.assertIsNotNone(original.poll())
+        dirty = self._record()
+        self.assertTrue(dirty["needs_refresh"])
+        self.assertEqual(dirty["commit_token"], prior["commit_token"])
 
         self.world.replies = ["the briefing"]
         answered = self._create(client, messages)
         self.assertEqual(answered.choices[0].message.content, "the briefing")
-        self.assertTrue(self.world.workers[-1].received[-1].endswith(
-            _NATIVE_BLOCK_NOTE.format(tool="execute_code")))
-        self.assertEqual(client._native_block_streak, 0)
+        fresh = self.world.workers[-1]
+        self.assertNotIn("--conversation", fresh.cmd)
+        self.assertNotEqual(fresh.conversation, original.conversation)
+        self.assertTrue(fresh.received[-1].endswith(_NATIVE_BLOCK_NOTE))
+        self.assertFalse(self._record()["needs_refresh"])
         self.assertIsNone(client._native_block_note)
 
-    def test_a_repeated_blocked_native_step_shows_the_notice(self):
+    def test_a_repeated_blocked_native_step_raises_protocol_error(self):
         client = self._client()
         messages = [{"role": "user", "content": "write the briefing"}]
         self.world.native_tools = ["execute_code", "execute_code"]
         self.assertIsNone(self._create(client, messages).choices[0].message.content)
-        # A second empty in a row would make Hermes fail over to another provider.
-        notice = self._create(client, messages).choices[0].message.content
-        self.assertIn("blocked by host security policy", notice)
+        with self.assertRaisesRegex(stream_mod.NativeToolProtocolError, "execute_code"):
+            self._create(client, messages)
+        self.assertIsNone(self._record())
+        self.assertIsNone(client._native_block_note)
+        self.assertEqual(len(self.world.workers), 2)
+        self.assertTrue(all(p.poll() is not None for p in self.world.workers))
+        # A separate turn can acquire the same persistent lock again.
+        self.assertIsNotNone(self._create(client, messages).choices[0].message.content)
+
+    def test_corrective_note_cannot_be_silently_dropped_at_stdin_limit(self):
+        client = self._client()
+        messages = [{"role": "user", "content": "write the briefing"}]
+        self.world.native_tools = ["execute_code"]
+        self.assertIsNone(self._create(client, messages).choices[0].message.content)
+        limit = persist.stdin_byte_limit()
+        final = "x" * (limit - 1)
+        with patch.object(session, "pack_refresh", return_value=["seed", final]):
+            with self.assertRaises(persist.StdinPayloadTooLarge):
+                self._create(client, messages)
+        self.assertEqual(len(self.world.workers), 1)
+        self.assertIsNotNone(self._create(client, messages).choices[0].message.content)
 
     # -- failure, cancel, locking ------------------------------------------
     def test_failed_turn_marks_needs_refresh_and_releases_lock(self):

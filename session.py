@@ -386,16 +386,8 @@ class PersistentTurn:
     def _note_worker_activity(self, proc: subprocess.Popen) -> None:
         return None
 
-    # A neutralized native tool step retries on the client, as on the
-    # per-client path (issue #61); without these the notice was the answer.
-    def _note_native_block(self, tool_name: str, messages: list[dict[str, Any]]) -> bool:
-        note = getattr(self._client, "_note_native_block", None)
-        return callable(note) and note(tool_name, messages) is True
-
-    def _clear_native_block_streak(self) -> None:
-        clear = getattr(self._client, "_clear_native_block_streak", None)
-        if callable(clear):
-            clear()
+    def _note_native_block(self, messages: list[dict[str, Any]]) -> None:
+        self._client._note_native_block(messages)
 
     def _note_consumer_pull(self, active: bool) -> None:
         """AntigravityStream calls this around every read its consumer makes."""
@@ -749,27 +741,30 @@ def _start_turn(turn: PersistentTurn, store: PersistStore, key: str, record: dic
 
     take_note = getattr(client, "_take_native_block_note", None)
     note = take_note(messages) if callable(take_note) else None
+    if not tools:
+        note = None
 
     def with_note(parts: list[str]) -> list[str]:
-        """The retry of a blocked native step carries the note on its real turn."""
-        if note and parts:
-            noted = f"{parts[-1].rstrip()}\n\n{note}"
-            if persist.utf8_len(noted) < persist.stdin_byte_limit():
-                parts[-1] = noted
+        if note is not None:
+            parts[-1] += "\n\n" + note
+            check_stdin_bytes(parts[-1])
         return parts
 
     # The resolved id carries the effort suffix; an effort change alone must
     # resume (respawning with --conversation), so compare the base model.
     agent = turn.resolve_agent()
-    decision = decide(record, messages, model=_base_model(model), tools_hash=turn._tools_hash,
-                      system_hash=turn._system_hash, agent=agent)
+    if note is not None:
+        decision = persist.Decision(False, "native tool corrective retry")
+    else:
+        decision = decide(record, messages, model=_base_model(model), tools_hash=turn._tools_hash,
+                          system_hash=turn._system_hash, agent=agent)
     payloads: list[str] = []
     pending: list[str] = []
     if decision.resume:
         assert record is not None
         conversation_id = record["agy_conversation_id"]
-        payloads = with_note(split_delta(decision.delta, pending_user_text=_latest_user_text(messages),
-                                         media_sink=media_sink))
+        payloads = split_delta(decision.delta, pending_user_text=_latest_user_text(messages),
+                               media_sink=media_sink)
         worker = _registered(turn._registry_key)
         reusable = (
             worker is not None and worker.alive() and not worker.awaiting_init
@@ -851,6 +846,7 @@ def _start_turn(turn: PersistentTurn, store: PersistStore, key: str, record: dic
         conversation_key=f"persist:{key}",
         previous_turn_end=_record_time(record),
         reported_prompt_tokens=turn.hermes_tokens,
+        native_block_retry=note is not None,
     )
     turn.start_abandon_watchdog()
     return stream
