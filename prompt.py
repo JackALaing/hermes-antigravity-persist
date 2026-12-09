@@ -1198,6 +1198,74 @@ def _join_full_prompt_parts(parts: "_FullPromptParts") -> str:
     return "\n\n".join(s.strip() for s in _apply_media_viewing_protocol(sections) if s and s.strip())
 
 
+_SUMMARY_PREFIXES = (
+    "[CONTEXT COMPACTION",
+    "[CONTEXT SUMMARY]:",
+    "[PRIOR CONTEXT",
+    "[Current user objective preserved from compacted history]",
+    "[Your active task list was preserved",
+    "[Planning state preserved",
+)
+_SUMMARY_HEADER_RE = re.compile(r"\[(?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node \d+\)\]")
+
+
+
+def _is_summary_header(text: str) -> bool:
+    text = text.lstrip()
+    return text.startswith(_SUMMARY_PREFIXES) or bool(_SUMMARY_HEADER_RE.match(text))
+
+
+def _historical_tool_call_indices(history: Sequence[dict[str, Any]]) -> set[int]:
+    """Only compact calls before a confirmed new request, outside the newest eight."""
+    active_start = 0  # A compacted suffix with no real user boundary may all be active.
+    assistant_calls = []
+    for i, msg in enumerate(history):
+        role = str(msg.get("role") or "").strip().lower()
+        if role == "assistant" and msg.get("tool_calls"):
+            assistant_calls.append(i)
+        elif role == "user" and not msg.get("_empty_recovery_synthetic"):
+            # Boundary detection must not materialize media or reinterpret a
+            # structured user message. An uncertain boundary keeps more history.
+            content = msg.get("content")
+            text = content.strip() if isinstance(content, str) else ""
+            if (text and text != _EMPTY_TOOL_RESPONSE_NUDGE
+                    and not _is_summary_header(text) and not text.startswith(_INFLIGHT_REPLAY_PREFIX)):
+                active_start = i
+    return {i for i in assistant_calls[:-8] if i < active_start}
+
+
+_HISTORICAL_TOOL_CALL_MAX_WEIGHT = 500
+
+
+def _historical_tool_call_note(call_id: Any, name: Any, args: Any) -> str:
+    """Keep bounded metadata, never a runnable frame or an argument preview."""
+    note = "Historical tool call (arguments omitted):"
+    fields = [("id", call_id), ("tool", name)]
+    if isinstance(args, dict):
+        fields.extend((key, args.get(key)) for key in ("path", "file_path", "target", "url"))
+    for key, value in fields:
+        if not isinstance(value, str) or len(value) > _HISTORICAL_TOOL_CALL_MAX_WEIGHT:
+            continue
+        quoted = json.dumps(value, ensure_ascii=False).replace("<", r"\u003c").replace(">", r"\u003e")
+        field = f" {key}={quoted}"
+        if _prompt_weight(note + field) <= _HISTORICAL_TOOL_CALL_MAX_WEIGHT:
+            note += field
+    return note
+
+
+def _render_transcript_call(call: dict[str, Any], *, historical: bool) -> str:
+    fn = call.get("function") or {}
+    call_id = call.get("id") or "call_1"
+    name = fn.get("name", "")
+    args = _arguments_for_prompt(fn.get("arguments", "{}"))
+    frame = "<tool_call>" + json.dumps({
+        "id": call_id, "type": "function", "function": {"name": name, "arguments": args},
+    }, ensure_ascii=False) + "</tool_call>"
+    if historical and _prompt_weight(frame) > _HISTORICAL_TOOL_CALL_MAX_WEIGHT:
+        return _historical_tool_call_note(call_id, name, args)
+    return frame
+
+
 def _assemble_full_prompt_parts(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]] | None = None,
@@ -1259,6 +1327,8 @@ def _assemble_full_prompt_parts(
         else set(tool_indices)
     )
 
+    # Include the latest user boundary even when the closing owns its rendering.
+    historical_calls = _historical_tool_call_indices(history_messages)
     for i, message in enumerate(prior_messages):
         role = str(message.get("role") or "unknown").strip().lower()
         rendered_content = _render_message_content(message.get("content"))
@@ -1289,16 +1359,7 @@ def _assemble_full_prompt_parts(
             if tool_calls := message.get("tool_calls"):
                 for tc in tool_calls:
                     if isinstance(tc, dict):
-                        fn = tc.get("function") or {}
-                        call_obj = {
-                            "id": tc.get("id") or "call_1",
-                            "type": "function",
-                            "function": {
-                                "name": fn.get("name", ""),
-                                "arguments": _arguments_for_prompt(fn.get("arguments", "{}")),
-                            }
-                        }
-                        parts.append(f"<tool_call>{json.dumps(call_obj, ensure_ascii=False)}</tool_call>")
+                        parts.append(_render_transcript_call(tc, historical=i in historical_calls))
             if parts:
                 transcript.append("Assistant:\n" + "\n".join(parts))
             continue
@@ -1577,7 +1638,9 @@ def _messages_match_prefix(history: Sequence[dict[str, Any]], incoming: Sequence
     return True
 
 
-def _render_transcript_entry(msg: dict[str, Any], media_sink: Optional[set] = None) -> str:
+def _render_transcript_entry(
+    msg: dict[str, Any], media_sink: Optional[set] = None, *, historical_calls: bool = False,
+) -> str:
     """Render one non-system message as a transcript entry ('' when empty)."""
     role = str(msg.get("role") or "").strip().lower()
     rendered_content = _render_message_content(msg.get("content"), media_sink)
@@ -1599,16 +1662,7 @@ def _render_transcript_entry(msg: dict[str, Any], media_sink: Optional[set] = No
         if tool_calls := msg.get("tool_calls"):
             for tc in tool_calls:
                 if isinstance(tc, dict):
-                    fn = tc.get("function") or {}
-                    call_obj = {
-                        "id": tc.get("id") or "call_1",
-                        "type": "function",
-                        "function": {
-                            "name": fn.get("name", ""),
-                            "arguments": _arguments_for_prompt(fn.get("arguments", "{}")),
-                        }
-                    }
-                    subparts.append(f"<tool_call>{json.dumps(call_obj, ensure_ascii=False)}</tool_call>")
+                    subparts.append(_render_transcript_call(tc, historical=historical_calls))
         return ("Assistant:\n" + "\n".join(subparts)) if subparts else ""
     label = _ROLE_LABELS.get(role, "Context")
     return f"{label}:\n{rendered_content}" if rendered_content else ""

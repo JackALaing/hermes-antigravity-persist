@@ -48,6 +48,8 @@ try:
         _delta_parts,
         _format_delta_prompt,
         _format_messages_as_prompt,
+        _historical_tool_call_indices,
+        _is_summary_header,
         _is_recovery_nudge,
         _latest_user_text,
         _render_transcript_entry,
@@ -61,6 +63,8 @@ except ImportError:
         _delta_parts,
         _format_delta_prompt,
         _format_messages_as_prompt,
+        _historical_tool_call_indices,
+        _is_summary_header,
         _is_recovery_nudge,
         _latest_user_text,
         _render_transcript_entry,
@@ -1031,23 +1035,12 @@ def _final_message(header: str | None, entries: list[str], closing: list[str]) -
 # strips its private ``_compressed_summary`` key before providers see the
 # request, so detection is by the markers the compactors write, anchored at
 # the start of the message: a message that merely quotes a header is ordinary.
-_SUMMARY_PREFIXES = (
-    "[CONTEXT COMPACTION",
-    "[CONTEXT SUMMARY]:",
-    "[PRIOR CONTEXT",
-    "[Current user objective preserved from compacted history]",
-    "[Your active task list was preserved",
-    "[Planning state preserved",
-)
-_SUMMARY_HEADER_RE = re.compile(r"\[(?:Recent|Session Arc|Durable|Depth-\d+) Summary \(d\d+, node \d+\)\]")
-
-
 def is_summary_message(message: Any) -> bool:
     """A compaction summary / preserved-objective message (kept in every rebuild)."""
     if _role(message) not in ("user", "assistant"):
         return False
     text = _flatten_content(message.get("content")).lstrip()
-    return text.startswith(_SUMMARY_PREFIXES) or bool(_SUMMARY_HEADER_RE.match(text))
+    return _is_summary_header(text)
 
 
 # How many of the newest tool results keep their full output in a split
@@ -1089,8 +1082,9 @@ def _split_history(history: list[dict[str, Any]], media_sink: Optional[set]):
             break
     summaries: list[str] = []
     older: list[str] = []
-    for message in history[:loop_start]:
-        entry = _render_transcript_entry(message)
+    historical_calls = _historical_tool_call_indices(history)
+    for index, message in enumerate(history[:loop_start]):
+        entry = _render_transcript_entry(message, historical_calls=index in historical_calls)
         if entry:
             (summaries if is_summary_message(message) else older).append(entry)
     # The closing restates the request in full: a rebuild sends it once, and
