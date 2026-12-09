@@ -545,8 +545,8 @@ _PROMPT_PREAMBLE = (
     "All tool executions and filesystem interactions are performed exclusively by Hermes Agent on the host side.",
     "IMPORTANT INSTRUCTIONS FOR TOOLS:",
     "- If you need to call a tool, emit ONLY <tool_call>{...}</tool_call> blocks in plain text output—NEVER use the native functionCall / tool_use channel.",
-    "- Each <tool_call> block must contain a single valid JSON object with 'id' (unique per call), 'type': 'function', and 'function': {'name': '...', 'arguments': '...'}." ,
-    "- 'arguments' must be a valid, properly JSON-escaped string encoding the function's arguments object.",
+    "- Each <tool_call> block must contain a single valid JSON object with 'id' (unique per call), 'type': 'function', and 'function': {'name': '...', 'arguments': {...}}." ,
+    "- 'arguments' should be a plain JSON object matching the tool's parameter schema (no double-JSON-escaping needed; a JSON-encoded string is also accepted).",
     "- Do NOT execute local shell commands or file operations directly; only output <tool_call> tags so Hermes can execute them safely.",
     "- NEVER simulate or hallucinate Tool Results (e.g. 'Tool Result (...):'). Hermes Agent executes tools externally and will supply real results in subsequent turns.",
     "- After emitting tool calls, STOP generating immediately. Do NOT generate results, execution output, or commentary after tool calls.",
@@ -1113,19 +1113,41 @@ def _tool_loop_objective_section(user_text: str) -> str:
     )
 
 
+_TOOL_CALL_CONTRACT = (
+    "Available tools (OpenAI function schema). "
+    "When using a tool, emit ONLY <tool_call>{...}</tool_call> with one JSON object "
+    "containing id/type/function{name,arguments}. arguments should be a JSON object "
+    "(a JSON string is also accepted)."
+)
+
+
 def _tool_sections(tools: list[dict[str, Any]] | None, tool_choice: Any) -> list[str]:
-    """Prompt sections describing the host's tools and the call protocol."""
-    try:
-        from agent.acp_openai_bridge import render_tool_bridge_sections
-        return list(render_tool_bridge_sections(tools, tool_choice))
-    except Exception:
-        tool_sections = []
-        if tools:
-            tool_sections.append(
-                "Available tools (OpenAI function schema):\n"
-                + json.dumps(tools, ensure_ascii=False)
-            )
-        return tool_sections
+    """Prompt sections describing the host's tools and the call protocol.
+
+    Same layout as Hermes' ``render_tool_bridge_sections`` (``{name,
+    description, parameters}`` specs, then an optional tool_choice hint),
+    rendered here so the plugin imports no private Hermes module and can ask
+    for plain-object arguments.
+    """
+    specs: list[dict[str, Any]] = []
+    for tool in tools or []:
+        fn = tool.get("function") if isinstance(tool, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        name = fn.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        specs.append({
+            "name": name.strip(),
+            "description": fn.get("description", ""),
+            "parameters": fn.get("parameters", {}),
+        })
+    sections: list[str] = []
+    if specs:
+        sections.append(_TOOL_CALL_CONTRACT + "\n" + json.dumps(specs, ensure_ascii=False))
+    if tool_choice is not None:
+        sections.append(f"Tool choice hint: {json.dumps(tool_choice, ensure_ascii=False)}")
+    return sections
 
 
 def _system_section(messages: Sequence[Any], media_sink: Optional[set] = None) -> str:
@@ -1273,7 +1295,7 @@ def _assemble_full_prompt_parts(
                             "type": "function",
                             "function": {
                                 "name": fn.get("name", ""),
-                                "arguments": fn.get("arguments", "{}") if isinstance(fn.get("arguments"), str) else json.dumps(fn.get("arguments", {}), ensure_ascii=False)
+                                "arguments": _arguments_for_prompt(fn.get("arguments", "{}")),
                             }
                         }
                         parts.append(f"<tool_call>{json.dumps(call_obj, ensure_ascii=False)}</tool_call>")
@@ -1583,7 +1605,7 @@ def _render_transcript_entry(msg: dict[str, Any], media_sink: Optional[set] = No
                         "type": "function",
                         "function": {
                             "name": fn.get("name", ""),
-                            "arguments": fn.get("arguments", "{}") if isinstance(fn.get("arguments"), str) else json.dumps(fn.get("arguments", {}), ensure_ascii=False)
+                            "arguments": _arguments_for_prompt(fn.get("arguments", "{}")),
                         }
                     }
                     subparts.append(f"<tool_call>{json.dumps(call_obj, ensure_ascii=False)}</tool_call>")
@@ -1640,7 +1662,7 @@ def _delta_parts(
         closing.append(
             "Continue the conversation from the latest tool result. "
             "REMINDER: You are in HEADLESS INFERENCE MODE. Native function-calling and native tools are disabled. "
-            "If you need to call a tool, emit ONLY <tool_call>{...}</tool_call> blocks in plain text with valid JSON and a properly JSON-escaped 'arguments' string. "
+            "If you need to call a tool, emit ONLY <tool_call>{...}</tool_call> blocks in plain text with valid JSON and a JSON object for 'arguments'. "
             "Never invoke native tools or emit native functionCall blocks."
         )
         if pending_user_text:
@@ -1920,7 +1942,11 @@ def _normalize_tool_arguments(
 
 
 def _tool_call_from_object(
-    obj: Any, ordinal: int, tool_schemas: dict[str, Any] | None = None
+    obj: Any,
+    ordinal: int,
+    tool_schemas: dict[str, Any] | None = None,
+    *,
+    frame_repaired: bool = False,
 ) -> Any | None:
     """Build one tool-call delta object from a decoded JSON value.
 
@@ -1929,6 +1955,9 @@ def _tool_call_from_object(
     malformed and returns None, so a nameless call is never emitted.
 
     A string ``arguments`` is validated (see :func:`_normalize_tool_arguments`).
+    A plain-object ``arguments`` is taken as is, unless the frame needed a
+    lenient repair (*frame_repaired*): then the repaired object must fit the
+    tool's schema, as a repaired string must.
     A call whose arguments cannot be made valid carries ``arguments_error``;
     the stream withholds it from Hermes and asks the model to re-emit it.
     """
@@ -1949,6 +1978,12 @@ def _tool_call_from_object(
     if isinstance(fn_args, str):
         fn_args, arguments_error = _normalize_tool_arguments(fn_name, fn_args, tool_schemas)
     else:
+        if frame_repaired and isinstance(fn_args, dict):
+            misfit = _arguments_fit_schema(fn_args, (tool_schemas or {}).get(fn_name))
+            if misfit:
+                arguments_error = (
+                    f"arguments are not valid JSON; the repaired object does not fit the schema ({misfit})"
+                )
         fn_args = json.dumps(fn_args, ensure_ascii=False)
     return SimpleNamespace(
         id=call_id,
@@ -2027,6 +2062,7 @@ def _extract_tagged_tool_calls(
         end = close + len(_TOOL_CALL_CLOSE)
         body = block[start + len(_TOOL_CALL_OPEN):close].strip()
         parsed = None
+        frame_repaired = False
         try:
             parsed = json.loads(body)
         except Exception:
@@ -2034,6 +2070,7 @@ def _extract_tagged_tool_calls(
             # one level up: an object-valued "arguments" carries the command.
             try:
                 parsed, fixes = _lenient_json_loads(body)
+                frame_repaired = True
                 logger.warning(
                     "Repaired <tool_call> frame JSON: %d invalid escape(s), %d unescaped quote(s)",
                     fixes["escape"],
@@ -2041,7 +2078,7 @@ def _extract_tagged_tool_calls(
                 )
             except ValueError:
                 parsed = None
-        call = _tool_call_from_object(parsed, len(calls) + 1, tool_schemas)
+        call = _tool_call_from_object(parsed, len(calls) + 1, tool_schemas, frame_repaired=frame_repaired)
         if call is None:
             text_parts.append(block[start:end])
             cur.advance(block[start:end])
@@ -2054,6 +2091,116 @@ def _extract_tagged_tool_calls(
         # ordinary prose that merely mentions the markup.
         return [], block.strip()
     return calls, "\n".join(part.strip() for part in text_parts if part and part.strip()).strip()
+
+
+_TOOL_CALL_JSON_START_RE = re.compile(
+    r"\{\s*\"id\"\s*:\s*\"[^\"]+\"\s*,\s*\"type\"\s*:\s*\"function\"\s*,\s*\"function\"\s*:\s*\{",
+    re.DOTALL,
+)
+
+
+def _find_balanced_json_object_end(text: str, start: int) -> int:
+    """End (exclusive) of the JSON object starting at *start*, or -1 when unbalanced.
+
+    String-aware, so braces inside string values do not change the depth.
+    """
+    depth = 0
+    in_string = False
+    escape = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return -1
+
+
+def _extract_bare_json_tool_calls(
+    block: str, tool_schemas: dict[str, Any] | None = None
+) -> tuple[list[Any], str]:
+    """Fallback for untagged ``{"id":..,"type":"function","function":{..}}`` calls.
+
+    Replaces Hermes' private ``acp_openai_bridge.extract_tool_calls_from_text``,
+    whose non-greedy regex assumes string-only arguments. Brace balancing keeps
+    plain-object (and nested) arguments whole, and every call goes through
+    :func:`_tool_call_from_object`, so arguments are validated as in tagged
+    frames.
+    """
+    if not isinstance(block, str) or not block.strip():
+        return [], ""
+    calls: list[Any] = []
+    consumed_spans: list[tuple[int, int]] = []
+    cursor = 0
+    while True:
+        m = _TOOL_CALL_JSON_START_RE.search(block, cursor)
+        if m is None:
+            break
+        end = _find_balanced_json_object_end(block, m.start())
+        if end == -1:
+            cursor = m.end()
+            continue
+        body = block[m.start():end]
+        parsed = None
+        frame_repaired = False
+        try:
+            parsed = json.loads(body)
+        except Exception:
+            try:
+                parsed, fixes = _lenient_json_loads(body)
+                frame_repaired = True
+                logger.warning(
+                    "Repaired bare JSON tool call: %d invalid escape(s), %d unescaped quote(s)",
+                    fixes["escape"],
+                    fixes["quote"],
+                )
+            except ValueError:
+                parsed = None
+        call = _tool_call_from_object(parsed, len(calls) + 1, tool_schemas, frame_repaired=frame_repaired)
+        if call is not None:
+            calls.append(call)
+            consumed_spans.append((m.start(), end))
+            cursor = end
+        else:
+            cursor = m.start() + 1
+    if not consumed_spans:
+        return [], block.strip()
+    parts: list[str] = []
+    pos = 0
+    for start, end in consumed_spans:
+        if pos < start:
+            parts.append(block[pos:start])
+        pos = max(pos, end)
+    if pos < len(block):
+        parts.append(block[pos:])
+    return calls, "\n".join(p.strip() for p in parts if p and p.strip()).strip()
+
+
+def _arguments_for_prompt(raw_args: Any) -> Any:
+    """Tool-call arguments as a transcript shows them: a plain JSON object
+    when they parse as one, so the model imitates single-encoded JSON rather
+    than error-prone double-escaped strings. Anything else is kept as is."""
+    if isinstance(raw_args, dict):
+        return raw_args
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+        except (ValueError, TypeError):
+            return raw_args
+        return parsed if isinstance(parsed, dict) else raw_args
+    return raw_args if raw_args is not None else {}
 
 
 def _parse_tool_block(
@@ -2069,11 +2216,7 @@ def _parse_tool_block(
     if _TOOL_CALL_OPEN in block:
         calls, cleaned_text = _extract_tagged_tool_calls(block, state=state, tool_schemas=tool_schemas)
     else:
-        try:
-            from agent.acp_openai_bridge import extract_tool_calls_from_text
-            calls, cleaned_text = extract_tool_calls_from_text(block)
-        except Exception:
-            cleaned_text = block
+        calls, cleaned_text = _extract_bare_json_tool_calls(block, tool_schemas=tool_schemas)
 
     deltas = []
     for i, call in enumerate(calls):

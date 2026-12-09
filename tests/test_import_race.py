@@ -1,9 +1,9 @@
 """Loading the client must warm the openai type tree on the loading thread.
 
-prompt.py imports agent.acp_openai_bridge lazily during the first turn, while Hermes
-starts the title-generation thread in parallel. Two threads first-importing
-openai.types.chat race and the loser sees a partially initialized module, so the
-session title is lost. Importing the bridge at client load removes the race.
+Hermes starts the title-generation thread in parallel with the first turn. Two
+threads first-importing openai.types.chat race and the loser sees a partially
+initialized module, so the session title is lost. Importing it at client load
+removes the race. The plugin imports no private Hermes module for this.
 """
 import os
 import subprocess
@@ -17,16 +17,16 @@ PLUGIN_DIR = Path(__file__).resolve().parent.parent
 class TestClientWarmsOpenAITypes(unittest.TestCase):
     def test_client_import_loads_openai_chat_types(self):
         try:
-            import agent.acp_openai_bridge  # noqa: F401
             import openai.types.chat  # noqa: F401
         except Exception:
-            self.skipTest("openai or agent.acp_openai_bridge not installed in test runner environment")
+            self.skipTest("openai not installed in test runner environment")
 
         code = (
             "import sys\n"
             "assert 'openai.types.chat' not in sys.modules\n"
             "import client\n"
-            "assert 'agent.acp_openai_bridge' in sys.modules\n"
+            "import prompt, persist, session, stream\n"
+            "assert 'agent.acp_openai_bridge' not in sys.modules\n"
             "assert 'openai.types.chat' in sys.modules\n"
             "print('ok')\n"
         )
