@@ -61,6 +61,7 @@ try:
         terminate_process,
         write_media_read_permissions,
     )
+    from .agy_context import note_truncation
     from .custom_agent import custom_agent_args, note_custom_agent_rejection
     from .models import split_effort_suffix
     from .prompt import _latest_user_text
@@ -93,6 +94,7 @@ except ImportError:
         terminate_process,
         write_media_read_permissions,
     )
+    from agy_context import note_truncation
     from custom_agent import custom_agent_args, note_custom_agent_rejection
     from models import split_effort_suffix
     from prompt import _latest_user_text
@@ -335,6 +337,8 @@ class PersistentTurn:
         self.agent = ""
         self._custom_agent_named = False
         self.worker: _Worker | None = None
+        # UTF-8 size of the last stdin message, for truncation notices.
+        self._last_write_bytes = 0
         self.seed_tokens = 0
         # This turn's seed outcome: a native-tool rejection (counted towards
         # single-message rebuilds) or a seeded rebuild fully accepted (resets
@@ -606,6 +610,7 @@ class PersistentTurn:
         if self._cancelled:
             raise RuntimeError("Antigravity request cancelled.")
         _write_user_event(worker.proc, payload)
+        self._last_write_bytes = persist.utf8_len(payload)
         if not worker.awaiting_init:
             return []
         worker.awaiting_init = False
@@ -661,6 +666,10 @@ class PersistentTurn:
                 error = str(result.get("error") or "")
                 if isinstance(result.get("usage"), dict):
                     result_usage = result["usage"]
+                # A cut part is reported in the result error (trusted, so
+                # it may teach a smaller cap) or in the reply (logged only).
+                note_truncation(error, self._last_write_bytes, learn=True)
+                note_truncation(result.get("response"), self._last_write_bytes, learn=False)
                 break
         if result_usage:
             _delta_worker_usage(result_usage, worker.usage_baseline)
@@ -745,7 +754,7 @@ def _start_turn(turn: PersistentTurn, store: PersistStore, key: str, record: dic
         """The retry of a blocked native step carries the note on its real turn."""
         if note and parts:
             noted = f"{parts[-1].rstrip()}\n\n{note}"
-            if persist.utf8_len(noted) < persist.MAX_STDIN_BYTES:
+            if persist.utf8_len(noted) < persist.stdin_byte_limit():
                 parts[-1] = noted
         return parts
 
@@ -835,6 +844,7 @@ def _start_turn(turn: PersistentTurn, store: PersistStore, key: str, record: dic
         messages=messages,
         usage_baseline=worker.usage_baseline,
         prompt_chars=len(payloads[-1]),
+        prompt_bytes=persist.utf8_len(payloads[-1]),
         delivery_watch=None,
         pending_lines=pending,
         turn_kind="resume" if decision.resume else "refresh",

@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import Any, Iterator, NamedTuple
 
 try:
+    from .agy_context import note_truncation
     from .custom_agent import note_custom_agent_rejection
     from .process import _check_early_quota_error
     from .prompt import (
@@ -32,6 +33,7 @@ try:
         media_reference_paths,
     )
 except ImportError:
+    from agy_context import note_truncation
     from custom_agent import note_custom_agent_rejection
     from process import _check_early_quota_error
     from prompt import (
@@ -461,6 +463,7 @@ class AntigravityStream(Iterator[Any]):
         messages: list[dict[str, Any]] | None = None,
         usage_baseline: dict[str, int] | None = None,
         prompt_chars: int = 0,
+        prompt_bytes: int = 0,
         delivery_watch: Any = None,
         delivery_sample_key: str = "",
         followup_segments: list[str] | None = None,
@@ -513,6 +516,9 @@ class AntigravityStream(Iterator[Any]):
         # Size of the prompt this stream's process was fed, so the usage chunk
         # can be checked against it (delivery.py, issue #29).
         self.prompt_chars = max(int(prompt_chars or 0), 0)
+        # UTF-8 size of the stdin message agy is answering (the current part
+        # of a split send): a truncation notice is checked against it.
+        self.prompt_bytes = max(int(prompt_bytes or 0), 0) or self.prompt_chars
         # Captured per request, not looked up on a mutable client at completion.
         # Worker deltas and concurrent oneshots must never share samples.
         self.delivery_watch = delivery_watch
@@ -1166,6 +1172,15 @@ class AntigravityStream(Iterator[Any]):
         if getattr(self.client, "_custom_agent_named", False):
             note_custom_agent_rejection(detail)
 
+    def _note_truncation(self, res: dict[str, Any]) -> None:
+        """Log an agy truncation notice in a result; learn a cap from its error.
+
+        The error field is transport metadata and may tighten the process-wide
+        byte limit (agy_context). The response is model output: logged only.
+        """
+        note_truncation(res.get("error"), self.prompt_bytes, learn=True)
+        note_truncation(res.get("response"), self.prompt_bytes, learn=False)
+
     def _finish_priming_turn(self, res: dict[str, Any]) -> None:
         """Consume the result of a priming part and send the next part.
 
@@ -1176,6 +1191,7 @@ class AntigravityStream(Iterator[Any]):
         part = self._segments_acked + 1
         status = res.get("status", "")
         error = res.get("error")
+        self._note_truncation(res)
         if error or status != "SUCCESS":
             if error:
                 # A split full send raises here, before the result handler
@@ -1195,6 +1211,7 @@ class AntigravityStream(Iterator[Any]):
             _delta_worker_usage(usage, baseline)
         self._segments_acked = part
         segment = self._pending_segments.pop(0)
+        self.prompt_bytes = len(segment.encode("utf-8", "replace"))
         logger.info(
             "Antigravity context part %d/%d acknowledged; sending part %d (%d chars)",
             part,
@@ -1624,6 +1641,7 @@ class AntigravityStream(Iterator[Any]):
                         # spawns without the agent.
                         self._note_agent_rejection(error_msg)
                     saw_result = True
+                    self._note_truncation(res)
                     # Fold a response that never streamed as deltas into the
                     # buffer so the post-loop flush emits it as content.
                     final_resp = res.get("response", "")

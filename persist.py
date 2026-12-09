@@ -68,6 +68,11 @@ except ImportError:
         _tool_sections,
     )
 
+try:
+    from .agy_context import learned_byte_limit
+except ImportError:
+    from agy_context import learned_byte_limit
+
 logger = logging.getLogger(__name__)
 
 RECORD_VERSION = 1
@@ -95,7 +100,8 @@ REFRESH_SIZE_TOKENS = 360_000
 REFRESH_MAX_TOKENS = 200_000
 REBUILD_MAX_FRACTION = 0.75
 # agy silently truncated stdin messages of ~191,000 bytes and up; 185,000
-# passed. Every write must be strictly below this.
+# passed. Every write must be strictly below this (stdin_byte_limit(), which
+# only goes lower when agy reports a cut that proves a smaller cap).
 MAX_STDIN_BYTES = 180_000
 # The static prefix (preamble, tools, system) must leave room for history.
 PREFIX_MAX_BYTES = 170_000
@@ -196,13 +202,27 @@ def refresh_max_tokens() -> int:
     return cap
 
 
+def stdin_byte_limit() -> int:
+    """Byte limit every stdin message must stay strictly below.
+
+    ``MAX_STDIN_BYTES``, or less once agy has reported a truncation that
+    proves a smaller cap (agy_context.note_truncation).
+    """
+    return learned_byte_limit(MAX_STDIN_BYTES)
+
+
+def prefix_byte_limit() -> int:
+    """Largest static prefix, keeping the same room below the stdin limit."""
+    return min(PREFIX_MAX_BYTES, stdin_byte_limit() - (MAX_STDIN_BYTES - PREFIX_MAX_BYTES))
+
+
 def check_stdin_bytes(content: str) -> None:
     """The byte guard every stdin write goes through."""
     size = utf8_len(content)
-    if size >= MAX_STDIN_BYTES:
+    if size >= stdin_byte_limit():
         raise StdinPayloadTooLarge(
             f"Antigravity prompt of {size:,} UTF-8 bytes exceeds agy's stdin limit "
-            f"of {MAX_STDIN_BYTES:,} bytes; refusing to send a silently truncated prompt."
+            f"of {stdin_byte_limit():,} bytes; refusing to send a silently truncated prompt."
         )
 
 
@@ -1086,10 +1106,10 @@ def _prefix_sections(messages, tools, tool_choice, media_sink) -> list[str]:
     if system:
         sections.append(system)
     prefix_size = _joined_len(sections)
-    if prefix_size > PREFIX_MAX_BYTES:
+    if prefix_size > prefix_byte_limit():
         raise StdinPayloadTooLarge(
             f"Antigravity prompt prefix (preamble, tools and system instructions) is "
-            f"{prefix_size:,} UTF-8 bytes, over the {PREFIX_MAX_BYTES:,}-byte limit; "
+            f"{prefix_size:,} UTF-8 bytes, over the {prefix_byte_limit():,}-byte limit; "
             "refusing to send a truncated prompt."
         )
     return sections
@@ -1110,7 +1130,7 @@ def _require_active(omitted: int, older_count: int) -> None:
     if omitted > older_count:
         raise _ActiveLoopTooLarge(
             "Antigravity prompt: the latest request and its active tool loop alone "
-            f"exceed agy's stdin limit of {MAX_STDIN_BYTES:,} bytes per message."
+            f"exceed agy's stdin limit of {stdin_byte_limit():,} bytes per message."
         )
 
 
@@ -1193,7 +1213,7 @@ def pack_refresh(
     prefix = _prefix_sections(messages, tools, tool_choice, media_sink)
     cap = refresh_max_tokens() if max_tokens is None else max_tokens
     single = max_messages is not None and max_messages <= 1
-    if utf8_len(full) < MAX_STDIN_BYTES and (single or estimate_tokens(full) <= cap):
+    if utf8_len(full) < stdin_byte_limit() and (single or estimate_tokens(full) <= cap):
         return [full]
 
     history = [m for m in messages if isinstance(m, dict) and _role(m) != "system"]
@@ -1229,7 +1249,7 @@ def pack_refresh(
 def _pack_single(history: list[dict[str, Any]], prefix: list[str], media_sink: Optional[set]) -> list[str]:
     """One message: prefix, summaries, the newest history that fits, the request."""
     summaries, older, active, closing = _split_history(history, media_sink)
-    capacity = MAX_STDIN_BYTES - _HEADER_RESERVE
+    capacity = stdin_byte_limit() - _HEADER_RESERVE
     summary_pieces = _presplit(summaries, capacity // 2)
     older_pieces = _presplit(older, capacity // 2)
     active_pieces = _presplit(active, capacity // 2)
@@ -1263,11 +1283,11 @@ def _pack_single(history: list[dict[str, Any]], prefix: list[str], media_sink: O
             "Antigravity one-shot prompt omits the %d oldest history piece(s) (~%d estimated tokens, "
             "%d of them summary pieces) to fit agy's %d-byte stdin limit; kept %d and %d summary piece(s)",
             len(omitted), sum(estimate_tokens(e) for e in omitted), len(dropped_summaries),
-            MAX_STDIN_BYTES, len(tail), len(head),
+            stdin_byte_limit(), len(tail), len(head),
         )
     if truncated:
         logger.warning("Antigravity one-shot prompt cut the oldest kept summary piece by %d bytes "
-                       "to fit agy's %d-byte stdin limit", truncated, MAX_STDIN_BYTES)
+                       "to fit agy's %d-byte stdin limit", truncated, stdin_byte_limit())
     return [_single_message(prefix, head + marker, tail, closing)]
 
 
@@ -1284,7 +1304,7 @@ def _pack_split(history: list[dict[str, Any]], prefix: list[str], cap: int,
     ``SEED_HEADER``.
     """
     summaries, older, active, closing = _split_history(history, media_sink)
-    capacity = MAX_STDIN_BYTES - _HEADER_RESERVE
+    capacity = stdin_byte_limit() - _HEADER_RESERVE
     final_base = _joined_len(closing) + 64
     final_room = capacity - final_base
     if spill_active and final_room < _MIN_FINAL_ROOM:
@@ -1295,7 +1315,7 @@ def _pack_split(history: list[dict[str, Any]], prefix: list[str], cap: int,
         raise StdinPayloadTooLarge(
             f"Antigravity prompt: the latest request and its instructions "
             f"({_joined_len(closing):,} UTF-8 bytes) plus the tool loop it serves exceed agy's "
-            f"stdin limit of {MAX_STDIN_BYTES:,} bytes per message, leaving no room for the loop "
+            f"stdin limit of {stdin_byte_limit():,} bytes per message, leaving no room for the loop "
             "in the final part; refusing to send a truncated prompt."
         )
 
@@ -1402,14 +1422,14 @@ def split_delta(
     (answered with ACK) followed by a final part that carries the request.
     """
     full = _format_delta_prompt(delta, pending_user_text=pending_user_text, media_sink=media_sink)
-    if utf8_len(full) < MAX_STDIN_BYTES:
+    if utf8_len(full) < stdin_byte_limit():
         return [full]
     entries, closing = _delta_parts(delta, pending_user_text, media_sink)
-    capacity = MAX_STDIN_BYTES - _HEADER_RESERVE
+    capacity = stdin_byte_limit() - _HEADER_RESERVE
     if _joined_len(closing) + 64 > capacity:
         raise StdinPayloadTooLarge(
             f"Antigravity prompt: the latest request alone exceeds agy's stdin limit of "
-            f"{MAX_STDIN_BYTES:,} bytes."
+            f"{stdin_byte_limit():,} bytes."
         )
     entries = _presplit(entries, capacity // 2)
     final_entries = _fill_from_end(entries, capacity, _joined_len(closing) + 64)

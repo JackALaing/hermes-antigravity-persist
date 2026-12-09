@@ -73,9 +73,9 @@ try:
     from .stream import AntigravityStream, collect_stream_completion
     from .debug import dump_prompt_debug
     from .persist import (
-        MAX_STDIN_BYTES,
         check_stdin_bytes,
         is_persistent_request,
+        stdin_byte_limit,
         pack_oneshot,
         utf8_len,
     )
@@ -124,9 +124,9 @@ except ImportError:
     from stream import AntigravityStream, collect_stream_completion
     from debug import dump_prompt_debug
     from persist import (
-        MAX_STDIN_BYTES,
         check_stdin_bytes,
         is_persistent_request,
+        stdin_byte_limit,
         pack_oneshot,
         utf8_len,
     )
@@ -1264,6 +1264,7 @@ class AntigravityClient:
             tools=tools,
             is_worker=False,
             prompt_chars=len(prompt_text),
+            prompt_bytes=utf8_len(prompt_text),
             # The turn's messages feed the native media-attach allowlist
             # (read_file/view_file on referenced media paths only).
             messages=messages,
@@ -1408,7 +1409,7 @@ class AntigravityClient:
                     self._apply_native_block_note(holder, messages_list)
                     prompt_payload = holder[0]
                     # A delta agy would truncate restarts from a full send.
-                    if utf8_len(prompt_payload) >= MAX_STDIN_BYTES:
+                    if utf8_len(prompt_payload) >= stdin_byte_limit():
                         is_continuation = False
 
                 comparable_full_send = not is_continuation
@@ -1482,6 +1483,7 @@ class AntigravityClient:
                     messages=messages_list,
                     usage_baseline=worker_usage_baseline,
                     prompt_chars=len(prompt_payload),
+                    prompt_bytes=utf8_len(prompt_payload),
                     delivery_watch=self._delivery_watch if comparable_full_send else None,
                     delivery_sample_key=f"{resolved_model}:{effort}",
                     followup_segments=followup_segments,
@@ -1543,6 +1545,7 @@ class AntigravityClient:
                         messages=messages_list,
                         usage_baseline=worker_usage_baseline,
                         prompt_chars=len(prompt_payload),
+                        prompt_bytes=utf8_len(prompt_payload),
                         delivery_watch=self._delivery_watch if comparable_full_send else None,
                         delivery_sample_key=f"{resolved_model}:{effort}",
                         followup_segments=followup_segments,
