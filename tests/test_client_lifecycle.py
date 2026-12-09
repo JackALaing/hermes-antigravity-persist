@@ -132,6 +132,60 @@ def _pin_host_dependent_seams(test: unittest.TestCase) -> None:
         test.addCleanup(patcher.stop)
 
 
+class NonstreamWorkerOwnershipTests(unittest.TestCase):
+    def setUp(self):
+        _pin_host_dependent_seams(self)
+
+    def test_completed_or_failed_collection_cannot_touch_next_turn(self):
+        import client as client_module
+
+        for outcome in ("success", "error", "auth contention"):
+            with self.subTest(outcome=outcome), AntigravityClient() as client:
+                client._resolve_model_and_effort(MODEL, None)
+                client._agent_args()
+                proc = _mock_proc(_worker_turn_lines("first", "done"))
+                next_proc = _mock_proc([])
+                real_collect = client_module.collect_stream_completion
+
+                def collect_then_admit_next(stream):
+                    completion = real_collect(stream)
+                    # Place the competing request exactly between the stream's
+                    # release and the old create() call's cleanup.
+                    self.assertTrue(client._worker_lock.acquire(blocking=False))
+                    with client._lock:
+                        client._worker_proc = next_proc
+                    sync.reset_mock()  # Ignore the initial worker's normal token sync.
+                    if outcome == "error":
+                        raise RuntimeError("collection failed after releasing ownership")
+                    if outcome == "auth contention":
+                        completion.choices[0].message.content = None
+                        completion.choices[0].finish_reason = None
+                    return completion
+
+                with patch("subprocess.Popen", return_value=proc) as popen, \
+                        patch.object(client_module, "collect_stream_completion", side_effect=collect_then_admit_next), \
+                        patch.object(client_module, "_stderr_shows_auth_contention", return_value=True), \
+                        patch.object(client_module, "sync_isolated_token") as sync, \
+                        patch.object(client, "_terminate_process") as terminate:
+                    def create():
+                        return client.chat.completions.create(model=MODEL, messages=TURN_MESSAGES)
+
+                    try:
+                        if outcome == "error":
+                            with self.assertRaisesRegex(RuntimeError, "collection failed"):
+                                create()
+                        else:
+                            create()
+                        self.assertTrue(client._worker_lock.locked())
+                        self.assertIs(client._worker_proc, next_proc)
+                        terminate.assert_not_called()
+                        sync.assert_not_called()
+                        popen.assert_called_once()
+                    finally:
+                        if client._worker_lock.locked():
+                            client._worker_lock.release()
+
+
 class CyclicGcLockReentranceTests(unittest.TestCase):
     """Issue #10: a GC-finalized abandoned stream must never self-deadlock.
 

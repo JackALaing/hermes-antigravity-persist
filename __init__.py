@@ -296,6 +296,14 @@ def _classify_antigravity_error(
     """Classify agy CLI specific runtime errors so Hermes' smart failover /
     recovery pipeline triggers auto-compression, billing failover, or permanent auth abort.
     """
+    if getattr(error, "code", None) == "agy_native_tool_retry_required":
+        return {
+            "reason": "incomplete_response",
+            "retryable": True,
+            "should_compress": False,
+            "should_rotate_credential": False,
+            "should_fallback": False,
+        }
     if getattr(error, "code", None) == "agy_native_tool_protocol":
         return {
             "reason": "incomplete_response",

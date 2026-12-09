@@ -859,9 +859,8 @@ class PersistentSessionTests(unittest.TestCase):
         original = self.world.workers[-1]
         messages = [*initial, self._reply(first), {"role": "user", "content": "write the briefing"}]
         self.world.native_tools = ["execute_code"]
-        blocked = self._create(client, messages)
-        self.assertIsNone(blocked.choices[0].message.content)
-        self.assertEqual(blocked.choices[0].finish_reason, "stop")
+        with self.assertRaises(stream_mod.NativeToolRetryRequired):
+            self._create(client, messages)
         self.assertEqual(len(self.world.workers), 1)
         self.assertEqual(len(original.received), 2)
         self.assertIsNotNone(original.poll())
@@ -883,9 +882,11 @@ class PersistentSessionTests(unittest.TestCase):
         client = self._client()
         messages = [{"role": "user", "content": "write the briefing"}]
         self.world.native_tools = ["execute_code", "execute_code"]
-        self.assertIsNone(self._create(client, messages).choices[0].message.content)
-        with self.assertRaisesRegex(stream_mod.NativeToolProtocolError, "execute_code"):
+        with self.assertRaises(stream_mod.NativeToolRetryRequired):
             self._create(client, messages)
+        with self.assertRaisesRegex(stream_mod.NativeToolProtocolError, "execute_code") as caught:
+            self._create(client, messages)
+        self.assertIs(type(caught.exception), stream_mod.NativeToolProtocolError)
         self.assertIsNone(self._record())
         self.assertIsNone(client._native_block_note)
         self.assertEqual(len(self.world.workers), 2)
@@ -897,7 +898,8 @@ class PersistentSessionTests(unittest.TestCase):
         client = self._client()
         messages = [{"role": "user", "content": "write the briefing"}]
         self.world.native_tools = ["execute_code"]
-        self.assertIsNone(self._create(client, messages).choices[0].message.content)
+        with self.assertRaises(stream_mod.NativeToolRetryRequired):
+            self._create(client, messages)
         limit = persist.stdin_byte_limit()
         final = "x" * (limit - 1)
         with patch.object(session, "pack_refresh", return_value=["seed", final]):

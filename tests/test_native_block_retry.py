@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from client import _NATIVE_BLOCK_NOTE, AntigravityClient  # noqa: E402
 from prompt import _EMPTY_TOOL_RESPONSE_NUDGE  # noqa: E402
-from stream import NativeToolProtocolError  # noqa: E402
+from stream import NativeToolProtocolError, NativeToolRetryRequired  # noqa: E402
 import test_client_lifecycle as lifecycle  # noqa: E402
 
 MODEL = "gemini-3.8-flash"
@@ -70,15 +70,26 @@ class NativeBlockRetryTests(unittest.TestCase):
             ]
         return procs, results
 
-    def test_the_first_blocked_step_ends_empty_and_the_retry_carries_the_note(self) -> None:
+    def test_live_prose_then_native_block_signals_retry_without_releasing_calls(self) -> None:
         client = AntigravityClient()
         self.addCleanup(client.close)
 
         draft = 'I will check. <tool_call>{"id":"a","function":{"name":"terminal","arguments":"{}"}}</tool_call>'
-        _, results = self._run(client, [_blocked("conv-a", prefix=draft)], list(MESSAGES))
-        self.assertEqual(results[0].choices[0].message.content, None)
-        self.assertFalse(results[0].choices[0].message.tool_calls)
-        self.assertEqual(results[0].choices[0].finish_reason, "stop")
+        from agent.error_classifier import FailoverReason, classify_api_error
+
+        client._resolve_model_and_effort(MODEL, None)
+        client._agent_args()
+        with patch("subprocess.Popen", return_value=_proc(_blocked("conv-a", prefix=draft))):
+            stream = client.chat.completions.create(model=MODEL, messages=MESSAGES, tools=TOOLS, stream=True)
+            choice = next(stream).choices[0]
+            self.assertEqual(choice.delta.content, "I will check. ")
+            self.assertFalse(choice.delta.tool_calls or choice.finish_reason)
+            with self.assertRaises(NativeToolRetryRequired) as caught:
+                next(stream)
+        verdict = classify_api_error(caught.exception, provider="antigravity-subscription-directsdk")
+        self.assertEqual(verdict.reason, FailoverReason.incomplete_response)
+        self.assertTrue(verdict.retryable)
+        self.assertFalse(verdict.should_fallback or verdict.should_compress or verdict.should_rotate_credential)
         self.assertEqual(client._native_block_note, MESSAGES)
 
         # Hermes nudges with the same history; its hint edits only the tail.
@@ -99,14 +110,15 @@ class NativeBlockRetryTests(unittest.TestCase):
         client = AntigravityClient()
         self.addCleanup(client.close)
 
-        _, results = self._run(client, [_blocked("conv-a")], list(MESSAGES))
-        self.assertIsNone(results[0].choices[0].message.content)
+        with self.assertRaises(NativeToolRetryRequired):
+            self._run(client, [_blocked("conv-a")], list(MESSAGES))
         # v2026.9.24 sends a synthetic assistant/user pair after tool results.
         retry = [*MESSAGES, {"role": "assistant", "content": "(empty)"},
                  {"role": "user", "content": _EMPTY_TOOL_RESPONSE_NUDGE}]
         bad = _proc(_blocked("conv-b", "terminal", prefix="I will try again."))
         with patch("subprocess.Popen", return_value=bad), patch.object(client, "_terminate_process") as terminate:
             stream = client.chat.completions.create(model=MODEL, messages=retry, tools=TOOLS, stream=True)
+            self.assertEqual(next(stream).choices[0].delta.content, "I will try again.")
             with self.assertRaisesRegex(NativeToolProtocolError, "native tool protocol.*terminal") as caught:
                 next(stream)
             terminate.assert_called_once_with(bad)
@@ -130,7 +142,8 @@ class NativeBlockRetryTests(unittest.TestCase):
         client = AntigravityClient()
         self.addCleanup(client.close)
 
-        self._run(client, [_blocked("conv-a")], list(MESSAGES))
+        with self.assertRaises(NativeToolRetryRequired):
+            self._run(client, [_blocked("conv-a")], list(MESSAGES))
         other = [*MESSAGES[:-1], {**MESSAGES[-1], "content": "different tool result"}]
         procs, _ = self._run(client, [_answered("conv-b", "fine")], other)
 

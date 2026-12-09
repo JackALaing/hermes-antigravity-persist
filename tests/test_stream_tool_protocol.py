@@ -89,7 +89,7 @@ def _consumed(chunks):
     return calls, contents, finishes
 
 
-@pytest.mark.parametrize("source", ["same_delta", "split_delta", "result_only"])
+@pytest.mark.parametrize("source", ["same_delta", "split_delta", "result_only", "mixed_suffix", "mixed_echo"])
 @pytest.mark.parametrize("is_worker", [False, True])
 def test_hallucinated_result_keeps_only_calls_before_header(source, is_worker):
     first = _block("first", "first")
@@ -97,6 +97,9 @@ def test_hallucinated_result_keeps_only_calls_before_header(source, is_worker):
     fake = _block("not a real call", "fake")
     if source == "result_only":
         events = _events(final=first + second + "\nTool Result (second):\n" + fake)
+    elif source in {"mixed_suffix", "mixed_echo"}:
+        echo = first + second if source == "mixed_echo" else ""
+        events = _events(first, second, final=echo + "\nTool Result (second):\n" + fake)
     elif source == "same_delta":
         events = _events(first + second + "\nTool Result (second):\n" + fake)[:-1]
     else:
@@ -104,7 +107,7 @@ def test_hallucinated_result_keeps_only_calls_before_header(source, is_worker):
     stream, proc, client = _stream(events, is_worker=is_worker)
     if is_worker:
         client._worker_proc = proc
-    if source != "result_only":
+    if source in {"same_delta", "split_delta"}:
         # Fail immediately if the stream tries to read past the marker. In
         # production agy may stay alive without ever giving us a result.
         lines = proc.stdout.readlines()
@@ -119,6 +122,7 @@ def test_hallucinated_result_keeps_only_calls_before_header(source, is_worker):
         client._terminate_worker.assert_called_once_with()
         client._update_worker_history.assert_not_called()
         client._on_worker_turn_success.assert_not_called()
+        client._remember_worker_reply.assert_not_called()
     else:
         client._terminate_process.assert_called_with(proc)
 

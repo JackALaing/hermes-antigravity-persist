@@ -72,7 +72,7 @@ try:
     )
     from .custom_agent import custom_agent_args
     from .delivery import DeliveryWatch
-    from .stream import AntigravityStream, NativeToolProtocolError, collect_stream_completion
+    from .stream import AntigravityStream, collect_stream_completion
     from .debug import dump_prompt_debug
     from .persist import (
         check_stdin_bytes,
@@ -125,7 +125,7 @@ except ImportError:
     )
     from custom_agent import custom_agent_args
     from delivery import DeliveryWatch
-    from stream import AntigravityStream, NativeToolProtocolError, collect_stream_completion
+    from stream import AntigravityStream, collect_stream_completion
     from debug import dump_prompt_debug
     from persist import (
         check_stdin_bytes,
@@ -1413,8 +1413,9 @@ class AntigravityClient:
                 stream=stream,
             )
 
-        worker_acquired = self._worker_lock.acquire(blocking=False)
-        if worker_acquired:
+        owns_worker_lock = self._worker_lock.acquire(blocking=False)
+        if owns_worker_lock:
+            stream_iter: AntigravityStream | None = None
             try:
                 self._ensure_worker_media_permissions(turn_media_paths, worker_turn=True)
             except Exception:
@@ -1518,7 +1519,7 @@ class AntigravityClient:
                     tools=tools,
                     is_worker=True,
                     worker_lock=self._worker_lock,
-                    worker_lock_held=worker_acquired,
+                    worker_lock_held=True,
                     messages=messages_list,
                     usage_baseline=worker_usage_baseline,
                     prompt_chars=len(prompt_payload),
@@ -1530,6 +1531,7 @@ class AntigravityClient:
                     conversation_key=self._cache_log_key(),
                     native_block_retry=note is not None,
                 )
+                owns_worker_lock = False  # ownership transferred to stream_iter
                 if stream:
                     return stream_iter
                 completion: Any = None
@@ -1537,14 +1539,15 @@ class AntigravityClient:
                 while True:
                     self._raise_if_cancelled()
                     completion = collect_stream_completion(stream_iter)
-                    if stream_iter.native_blocked:
-                        # This stream already retired its worker and released the lock.
-                        self._raise_if_cancelled()
-                        return completion
                     self._raise_if_cancelled()
                     if auth_retried or not _empty_no_result(completion):
                         break
                     if not _stderr_shows_auth_contention(proc):
+                        break
+                    # Never reclaim a lock the stream already released: a new
+                    # turn may own it and may have replaced the worker.
+                    owns_worker_lock = stream_iter._take_worker_lock_ownership()
+                    if not owns_worker_lock:
                         break
                     # Token contention with another agy session on this
                     # account: the worker produced no result and its stderr
@@ -1574,6 +1577,7 @@ class AntigravityClient:
                             proc.stdin.write(json.dumps(event_msg) + "\n")
                             proc.stdin.flush()
                     except (BrokenPipeError, OSError):
+                        self._terminate_worker()
                         break
                     with self._lock:
                         worker_usage_baseline = self._worker_usage_baseline
@@ -1597,20 +1601,18 @@ class AntigravityClient:
                         conversation_key=self._cache_log_key(),
                         native_block_retry=note is not None,
                     )
-                try:
-                    self._raise_if_cancelled()
-                    return completion
-                finally:
-                    if self._worker_lock.locked():
-                        self._worker_lock.release()
-            except NativeToolProtocolError:
-                # The stream already retired its worker and released ownership.
-                raise
+                    owns_worker_lock = False  # ownership transferred to the retry stream
+                self._raise_if_cancelled()
+                return completion
             except Exception:
-                self._terminate_worker()
-                if self._worker_lock.locked():
-                    self._worker_lock.release()
+                if owns_worker_lock:
+                    self._terminate_worker()
+                elif stream_iter is not None:
+                    stream_iter.close()
                 raise
+            finally:
+                if owns_worker_lock:
+                    self._worker_lock.release()
         else:
             self._ensure_worker_media_permissions(turn_media_paths, worker_turn=False)
             return self._run_oneshot_completion(
